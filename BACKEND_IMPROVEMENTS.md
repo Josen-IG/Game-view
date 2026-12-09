@@ -143,3 +143,68 @@ y antes de compensar la cámara.
   `tests/test_ball_fidelity.py` (16 tests sintéticos).
 
 La pestaña Vídeo y `match.py` permanecen sin cambios.
+
+## 8. Paso 2 — YOLOv9 como segundo voto del balón (2026-12-09, Game-view)
+
+Veredicto de Josenrique tras probar el Paso 1 en local: el balón ya
+no se pierde tanto, pero puede mejorar aún más. El límite del Paso 1
+era que YOLOv9 solo corría cuando el base no daba ninguna candidata:
+nunca corregía una candidata base incorrecta (línea blanca, pie).
+Este paso lo usa como segundo voto en los fotogramas dudosos, sin
+reentrenar y sin tocar `modelo_propio.pt`.
+
+- Nuevo módulo puro (solo stdlib, como `ball_fidelity.py`):
+  `ball_second_vote.py`, con la decisión testeable sin vídeo ni pesos.
+- Invocación selectiva: YOLOv9 NO corre en todos los fotogramas.
+  Solo se invoca si no hay balón base, si el base es de confianza
+  baja (< 0,25, el valor que el Paso 1 documenta como el punto en el
+  que el balón casi desaparece) o si el base es incompatible con la
+  trayectoria prevista. La tasa se cuenta en
+  `yolov9_invocation_rate_pct`. Con base confiado y compatible no se
+  invoca: eso es lo que mantiene el coste bajo.
+- Acuerdo: base y YOLOv9 a <= 4,0 unidades de plano entre sí (una
+  sigma base de `_elegir_balon`, `BALL_SEL_SIGMA_0`). Se queda el
+  base y se marca `ball_detector="both"` (`"bd": "both"` en el JSON).
+- Compatibilidad con la predicción: se reutiliza el criterio de
+  `_elegir_balon` (posición prevista por velocidad constante,
+  `sigma = 4,0 + 6,0 * dt`, proximidad gaussiana, tamaño plausible
+  con balón ~12% de la altura mediana de un jugador y ratio 0,4-2,5,
+  umbral 0,15, velocidad <= 25 alturas/s), con una diferencia
+  deliberada: la confianza NO entra en la puntuación, porque las
+  confianzas de dos modelos no son comparables.
+- Recuperación: base ausente, o base incompatible / de confianza
+  baja, y YOLOv9 compatible con la predicción (o de tamaño plausible
+  sin predicción). Se acepta como balón YOLO con
+  `detector="yolov9_soccer_ball"`. Para recuperar se exige tamaño
+  plausible estricto, porque YOLOv9 crea un balón donde el base no
+  vio ninguno.
+- Desacuerdo: ambas presentes, lejos entre sí y ninguna compatible
+  con la predicción. NO se elige a ciegas la de más confianza: la
+  muestra queda sin balón y el Kalman / la interpolación gestionan
+  el hueco. Se cuenta en `yolov9_disagreement_rejected`.
+- Predictor propio: el segundo voto mantiene su propio predictor de
+  velocidad constante (`update_prediction`, EMA 0,5 como
+  `BALL_SEL_VEL_EMA`), porque la UI corre con `ball_sel=False` y
+  `balon_pred` de `_elegir_balon` no se actualiza en ese camino.
+- Sin atajo a la persistencia: un balón recuperado por YOLOv9 pasa
+  por `apply_ball_fidelity` (3 detecciones YOLO compatibles en
+  0,5 s) como cualquier balón YOLO antes de confirmarse y alimentar
+  la posesión. Una recuperación aislada no se confirma.
+- Bloque de fidelidad (versión 2): añade `yolov9_invoked`,
+  `yolov9_agreement`, `yolov9_recovered`,
+  `yolov9_disagreement_rejected` y `yolov9_invocation_rate_pct`,
+  en el tracking JSON, en las estadísticas y en el informe `.md`.
+  Cobertura sigue sin ser precisión.
+- RF-DETR no se toca: sigue siendo el segundo respaldo, pero ahora
+  solo revisa fotogramas sin ninguna candidata a balón (ni base ni
+  YOLOv9). Un desacuerdo rechazado por el segundo voto no se reabre
+  con RF-DETR.
+- Tiros, goles y córners siguen sin reactivarse. Match_view no se toca.
+- Validación pendiente: mismo clip de 10 minutos de VEO en Colab
+  con GPU, con y sin `--ball-model hf`, y comparar el bloque
+  `ball_fidelity` (cobertura confirmada, huecos > 1 s,
+  `yolov9_recovered`, desacuerdos). En CPU local la doble
+  inferencia es mucho más lenta y el disco C: estaba lleno
+  (0 GB libres, 2026-12-09): no correr el análisis completo en local.
+  Tests: `tests/test_ball_second_vote.py` (25 tests sintéticos +
+  integración con detectores simulados).

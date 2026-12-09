@@ -38,7 +38,9 @@ siendo el peso activo):
    YOLO / interpolado / Kalman, tiempo sin balón, huecos > 1 s,
    detecciones aisladas rechazadas y cobertura. Cobertura no es
    precisión: sin anotación humana no se puede afirmar mejora
-   porcentual en vídeo real.
+   porcentual en vídeo real. El Paso 2 añade a ese bloque los
+   contadores del segundo voto YOLOv9 (invocaciones, acuerdos,
+   recuperaciones y desacuerdos rechazados).
 
 Este módulo es puro (solo stdlib) para poder probarlo sin vídeo, sin
 YOLO y sin OpenCV.
@@ -168,11 +170,17 @@ def confirm_ball_runs(samples):
     return confirmed, isolated, rejected_jumps
 
 
-def compute_ball_fidelity(samples, isolated_rejected=0, rejected_jumps=0):
+def compute_ball_fidelity(samples, isolated_rejected=0, rejected_jumps=0,
+                          second_vote=None):
     """Bloque de fidelidad del balón para el tracking JSON y el informe.
 
     Los porcentajes son sobre muestras, no sobre fotogramas de vídeo
     real sin etiquetar: describen cobertura, no precisión del modelo.
+    ``second_vote`` (Paso 2) es el dict de contadores de
+    ``ball_second_vote.new_second_vote_counts()``; si se pasa, el
+    bloque lleva además ``yolov9_invoked``, ``yolov9_agreement``,
+    ``yolov9_recovered``, ``yolov9_disagreement_rejected`` y la tasa
+    de invocación (``yolov9_invocation_rate_pct``).
     """
     total = len(samples)
     counts = {"yolo": 0, "interpolado": 0, "kalman": 0, "retenido": 0}
@@ -194,8 +202,10 @@ def compute_ball_fidelity(samples, isolated_rejected=0, rejected_jumps=0):
     def pct(n):
         return round(100.0 * n / total, 1) if total else 0.0
 
+    second_vote = second_vote or {}
+    yolov9_invoked = int(second_vote.get("yolov9_invoked", 0))
     return {
-        "version": 1,
+        "version": 2,
         "total_samples": total,
         "ball_yolo_confirmed_pct": pct(counts["yolo"]),
         "ball_yolo_confirmed_samples": counts["yolo"],
@@ -208,12 +218,21 @@ def compute_ball_fidelity(samples, isolated_rejected=0, rejected_jumps=0):
         "isolated_rejected": int(isolated_rejected),
         "rejected_impossible_jumps": int(rejected_jumps),
         "coverage_pct": pct(counts["yolo"]),
+        # Paso 2, segundo voto YOLOv9: contadores de invocación,
+        # acuerdo, recuperación y desacuerdo rechazado, más la tasa
+        # de invocación (muestras en las que se corrió YOLOv9).
+        "yolov9_invoked": yolov9_invoked,
+        "yolov9_agreement": int(second_vote.get("yolov9_agreement", 0)),
+        "yolov9_recovered": int(second_vote.get("yolov9_recovered", 0)),
+        "yolov9_disagreement_rejected": int(
+            second_vote.get("yolov9_disagreement_rejected", 0)),
+        "yolov9_invocation_rate_pct": pct(yolov9_invoked),
         "note": ("Cobertura no es precisión: sin anotación humana no se "
                  "puede afirmar mejora porcentual en vídeo real."),
     }
 
 
-def apply_ball_fidelity(samples):
+def apply_ball_fidelity(samples, second_vote=None):
     """Aplica la confirmación por persistencia a muestras ya suavizadas.
 
     Debe llamarse después de ``_suavizar_balon`` y
@@ -221,7 +240,10 @@ def apply_ball_fidelity(samples):
     detecciones YOLO no confirmadas se quitan de ``ball_s`` (y de
     ``ball_pitch_s``) para que no generen ``ball_scene`` ni posesión,
     pero se conserva el ``ball`` en bruto para auditarlas. Devuelve
-    ``(muestras, fidelity)``.
+    ``(muestras, fidelity)``. ``second_vote`` (Paso 2) son los
+    contadores de YOLOv9; un balón recuperado por YOLOv9 pasa por
+    esta misma persistencia, sin atajo: solo se confirma si forma
+    parte de una racha de 3 en 0,5 s.
     """
     # Detecciones brutas rechazadas antes de este paso por el suavizado
     # o por el Kalman (saltos, picos, innovación imposible): balón en
@@ -238,7 +260,8 @@ def apply_ball_fidelity(samples):
             m["ball_yolo_accepted"] = False
     fidelity = compute_ball_fidelity(
         samples, isolated_rejected=isolated,
-        rejected_jumps=rejected_before + rejected_jumps)
+        rejected_jumps=rejected_before + rejected_jumps,
+        second_vote=second_vote)
     return samples, fidelity
 
 

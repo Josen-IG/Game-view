@@ -92,6 +92,9 @@ from quality_metrics import assess_tracking_quality
 from pitch_filter import field_mask_from_frame, filter_pitch_people
 from ball_fidelity import (apply_ball_fidelity, ball_is_confirmed,
                            is_ball_candidate)
+from ball_second_vote import (count_decision, decide_second_vote,
+                              new_second_vote_counts,
+                              should_invoke_yolov9, update_prediction)
 
 # ---------------------------------------------------------------------------
 # Constantes / defaults (todos configurables por parámetro)
@@ -1440,6 +1443,7 @@ def _track_video(
     rfdetr_conf: float = 0.4,
     pitch_only: bool = True,
     auto_status: dict | None = None,
+    second_vote_counts: dict | None = None,
 ) -> tuple[list[dict], float, dict[int, str]]:
     """Pasa YOLO por el vídeo fotograma a fotograma con IDs persistentes.
 
@@ -1572,6 +1576,14 @@ def _track_video(
     # Predictor del balón para elegir entre candidatas (posición + velocidad
     # de velocidad constante, como el Kalman del post-proceso).
     balon_pred: dict | None = None
+    # Paso 2, segundo voto YOLOv9: contadores (se rellenan en el dict
+    # que pase el llamador, si lo pasa) y predictor propio de
+    # velocidad constante. Se mantiene aparte de balon_pred porque la
+    # UI corre con ball_sel=False y ese predictor no se actualiza:
+    # sin él, el caso "base dudoso" nunca se podría juzgar.
+    sv_counts = (second_vote_counts if second_vote_counts is not None
+                 else new_second_vote_counts())
+    sv_pred: dict | None = None
     procesados = 0
     total_a_procesar = max(1, int(duracion_partido * fps_real) // paso)
     try:
@@ -1670,42 +1682,88 @@ def _track_video(
                 # nada hoy, pero deja el umbral explícito y auditado.
                 candidatos_balon = [c for c in candidatos_balon
                                     if is_ball_candidate(c.get("conf"))]
-                # Fallback only: do not compare uncalibrated model scores.
-                if specialist is not None and not candidatos_balon:
+                # Altura mediana de jugador de esta muestra: la necesita
+                # el segundo voto (tamaño plausible del balón) y la
+                # selección por trayectoria.
+                hs_muestra = sorted(d["h"] for d in detecciones)
+                h_med = (hs_muestra[len(hs_muestra) // 2]
+                         if hs_muestra else None)
+                # Elegir el balón base entre las candidatas. Por defecto
+                # (ball_sel=True) por compatibilidad con la trayectoria
+                # prevista (Kalman) + confianza + tamaño; con
+                # ball_sel=False, la de más confianza (comportamiento
+                # anterior, para validación A/B). Puede quedar en None
+                # si _elegir_balon rechaza todas las candidatas.
+                balon_base = None
+                if candidatos_balon:
+                    if ball_sel:
+                        balon_base, balon_pred = _elegir_balon(
+                            candidatos_balon, balon_pred, t, h_med)
+                    else:
+                        balon_base = max(candidatos_balon,
+                                         key=lambda c: c["conf"])
+                # Paso 2, segundo voto YOLOv9 (ball_second_vote.py):
+                # YOLOv9 solo corre en fotogramas dudosos o sin balón
+                # base (sin candidata, confianza baja o incompatible
+                # con la trayectoria). El caso base-missing de antes
+                # queda conservado dentro de esa regla. Nunca se
+                # comparan confianzas entre modelos.
+                balon = balon_base
+                yolov9_candidates: list[dict] = []
+                if (specialist is not None
+                        and should_invoke_yolov9(
+                            balon_base, sv_pred, t, h_med)):
                     try:
-                        candidatos_balon = specialist.predict(frame, flip_x, flip_y)
+                        yolov9_candidates = specialist.predict(
+                            frame, flip_x, flip_y)
+                        sv_counts["yolov9_invoked"] = (
+                            sv_counts.get("yolov9_invoked", 0) + 1)
                     except Exception as error:
                         if auto_status is None:
-                            raise VideoProcessingError(f"Falló el detector adicional del balón: {error}") from error
-                        record_status(auto_status, "yolov9", "error", str(error), progress)
+                            raise VideoProcessingError(
+                                "Falló el detector adicional del balón: "
+                                f"{error}") from error
+                        record_status(auto_status, "yolov9", "error",
+                                      str(error), progress)
                         specialist = None
-                # Second fallback: only review frames still missing a ball.
+                    else:
+                        decision = decide_second_vote(
+                            balon_base, yolov9_candidates, sv_pred, t,
+                            h_med)
+                        count_decision(sv_counts, decision)
+                        if decision["action"] in ("agree", "recover"):
+                            balon = dict(decision["ball"])
+                            balon["detector"] = decision["ball_detector"]
+                        elif decision["action"] == "keep_base":
+                            balon = balon_base
+                        else:  # reject_disagreement / no_ball
+                            balon = None
+                # Second fallback: solo revisa fotogramas que siguen
+                # sin ninguna candidata a balón (ni base ni YOLOv9).
+                # Un desacuerdo rechazado por el segundo voto no se
+                # reabre con RF-DETR: la decisión fue no elegir.
                 rf_review = None
-                if reviewer is not None and not candidatos_balon:
+                if (reviewer is not None and not candidatos_balon
+                        and not yolov9_candidates):
                     try:
                         from rfdetr_detector import review_people
                         rf_review = reviewer.predict(frame, flip_x, flip_y)
-                        candidatos_balon = rf_review["ball"]
                         review_people(detecciones, rf_review["people"])
+                        if rf_review["ball"]:
+                            if ball_sel:
+                                balon, balon_pred = _elegir_balon(
+                                    rf_review["ball"], balon_pred, t, h_med)
+                            else:
+                                balon = max(rf_review["ball"],
+                                            key=lambda c: c["conf"])
                     except Exception as error:
                         if auto_status is None:
                             raise VideoProcessingError(f"Falló la revisión RF-DETR SoccerNet: {error}") from error
                         record_status(auto_status, "rfdetr", "error", str(error), progress)
                         reviewer, rf_review = None, None
-                # Elegir el balón entre las candidatas. Por defecto
-                # (ball_sel=True) por compatibilidad con la trayectoria
-                # prevista (Kalman) + confianza + tamaño; con
-                # ball_sel=False, la de más confianza (comportamiento
-                # anterior, para validación A/B).
-                if candidatos_balon:
-                    if ball_sel:
-                        hs = sorted(d["h"] for d in detecciones)
-                        h_med = hs[len(hs) // 2] if hs else None
-                        balon, balon_pred = _elegir_balon(
-                            candidatos_balon, balon_pred, t, h_med)
-                    else:
-                        balon = max(candidatos_balon,
-                                    key=lambda c: c["conf"])
+                # Actualizar el predictor del segundo voto con el balón
+                # finalmente elegido (base, YOLOv9 o RF-DETR).
+                sv_pred = update_prediction(sv_pred, balon, t)
                 # Keyframe del campo: recalibrar la homografía con los
                 # keypoints visibles en este fotograma (0,20 s a 320 px).
                 if (modelo_campo is not None
@@ -3029,6 +3087,12 @@ def _exportar_informe(informe: dict, estadisticas: dict, pases: list[dict],
             f"- Huecos sin balón confirmado > 1 s: {fid.get('gaps_over_1s', 0)} "
             f"· Detecciones aisladas rechazadas: {fid.get('isolated_rejected', 0)} "
             f"· Saltos imposibles rechazados: {fid.get('rejected_impossible_jumps', 0)}",
+            f"- Segundo voto YOLOv9: invocado en "
+            f"{fid.get('yolov9_invoked', 0)} muestras "
+            f"({fid.get('yolov9_invocation_rate_pct', 0)}%) · Acuerdos: "
+            f"{fid.get('yolov9_agreement', 0)} · Recuperados: "
+            f"{fid.get('yolov9_recovered', 0)} · Desacuerdos rechazados: "
+            f"{fid.get('yolov9_disagreement_rejected', 0)}",
             "- La posesión solo se calcula con balón YOLO confirmado; "
             "Kalman e interpolado no cuentan como detección.",
             "",
@@ -4458,6 +4522,9 @@ def _analizar_impl(
     fin = duracion_video
     if max_minutes:
         fin = min(fin, kickoff_offset + float(max_minutes) * 60.0)
+    # Paso 2, segundo voto YOLOv9: los contadores se rellenan en
+    # _track_video y se vuelcan en el bloque ball_fidelity.
+    second_vote_counts = new_second_vote_counts()
     muestras, duracion_partido, _equipos = _track_video(
         video_path, yolo_model, sample_fps, imgsz,
         color_local, color_visitante,
@@ -4471,6 +4538,7 @@ def _analizar_impl(
         pitch_keyframe_seconds=pitch_keyframe_seconds,
         device=device,
         auto_status=model_status if auto_models else None,
+        second_vote_counts=second_vote_counts,
     )
     integration_dir = video_path.parent / f"{video_path.stem}_clips" / "model_outputs"
     suggested_actions = []
@@ -4521,7 +4589,10 @@ def _analizar_impl(
     # persistencia (3 muestras compatibles en 0,5 s) alimenta la
     # posesión; las detecciones aisladas no se exportan como YOLO.
     # Va antes de _compensar_camara, que deriva ball_scene de ball_s.
-    muestras, ball_fidelity = apply_ball_fidelity(muestras)
+    # Paso 2: un balón recuperado por YOLOv9 pasa por esta misma
+    # persistencia, sin atajo; sus contadores van al bloque.
+    muestras, ball_fidelity = apply_ball_fidelity(
+        muestras, second_vote=second_vote_counts)
     muestras = _compensar_camara(muestras)
     muestras = _anotar_posesion(muestras, team_local, team_visitante)
     muestras = _anotar_porteros(muestras)
