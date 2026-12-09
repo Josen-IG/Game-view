@@ -90,6 +90,8 @@ from radar_quality import radar_calibration_valid, reject_collective_pitch_jumps
 from tactical_metrics import compute_tactical_metrics
 from quality_metrics import assess_tracking_quality
 from pitch_filter import field_mask_from_frame, filter_pitch_people
+from ball_fidelity import (apply_ball_fidelity, ball_is_confirmed,
+                           is_ball_candidate)
 
 # ---------------------------------------------------------------------------
 # Constantes / defaults (todos configurables por parámetro)
@@ -103,6 +105,14 @@ DEFAULT_POST_ROLL = 7                       # segundos después del evento en el
 MIN_GAP_SECONDS = 20                        # separación mínima entre candidatos
 MERGE_WINDOW_SECONDS = 8                    # señales a menos de 8 s se fusionan en 1 candidato
 BALL_GAP_MAX_SECONDS = 1.0                  # huecos de balón <= 1 s se interpolan (antes 2 s; idea del repo more-than-a-hack, que solo interpola 0.4 s: no inventar balón en huecos largos)
+# Fidelidad del balón, Paso 1 (ball_fidelity.py): el YOLO corre con un
+# único conf=0.10 para jugadores y balón; la separación se aplica
+# después de la predicción. El balón usa BALL_YOLO_CONF=0.10 en bruto
+# (NO bajarlo: a 0,25 el balón casi desaparece) y solo cuenta como
+# confirmado si aparece en 3 muestras compatibles dentro de 0,5 s.
+# Los jugadores usan PLAYER_MIN_CONFIDENCE=0.65 como umbral
+# documentado; en este paso no se aplica a su tracking, para no
+# cambiar su recall sin medirlo.
 BALL_EMA_ALPHA = 0.4                        # suavizado del balón (0-1, mayor = más reactivo)
 BALL_MAX_SPEED_BH = 25.0                    # salto máximo creíble del balón
 # en alturas/s (coordenadas de plano: balón + movimiento de cámara). Un tiro
@@ -1653,6 +1663,13 @@ def _track_video(
                                     "w": (x1 - x0) / ancho * 100.0,
                                     "h": (y1 - y0) / alto * 100.0,
                                     "pitch_x": None, "pitch_y": None})
+                # Separación de confianzas (Paso 1, ball_fidelity.py):
+                # el balón en bruto exige conf >= 0,10, sin bajarlo; la
+                # selectividad real la da la persistencia temporal, no
+                # el umbral. Con conf=0,10 en predict esto no descarta
+                # nada hoy, pero deja el umbral explícito y auditado.
+                candidatos_balon = [c for c in candidatos_balon
+                                    if is_ball_candidate(c.get("conf"))]
                 # Fallback only: do not compare uncalibrated model scores.
                 if specialist is not None and not candidatos_balon:
                     try:
@@ -2351,6 +2368,12 @@ def _anotar_posesion(muestras: list[dict], team_local: str, team_visitante: str)
     duelos, transiciones y recuperaciones, y con el suavizado esos
     eventos se perdían (los duelos pasaban de 6 a 1). La suave vive en
     m["possession_suave"] y solo la usan las estadísticas.
+
+    Paso 1, fidelidad del balón: la posesión solo se calcula con balón
+    confirmado YOLO (``ball_is_confirmed``). Un balón interpolado o
+    predicho por Kalman, o una detección aislada no confirmada, no
+    cambia la posesión: la posesión dura se congela en su último valor
+    y la suave rompe su racha, como cuando no hay balón.
     """
     posesion_actual = "desconocido"
     posesion_suave = "desconocido"
@@ -2358,11 +2381,14 @@ def _anotar_posesion(muestras: list[dict], team_local: str, team_visitante: str)
     racha_inicio = None
     for m in muestras:
         nuevo = None
-        if m["ball_scene"] is not None and m["people"]:
+        # Solo balón confirmado YOLO: ni Kalman ni interpolado cuentan
+        # como detección para la posesión.
+        balon_posesion = m["ball_scene"] if ball_is_confirmed(m) else None
+        if balon_posesion is not None and m["people"]:
             def dist_alturas(p):
                 px = (p["x"] - m["cam_off"][0]) / max(1.0, m["median_height"])
                 py = (p["y"] - m["cam_off"][1]) / max(1.0, m["median_height"])
-                return math.hypot(px - m["ball_scene"][0], py - m["ball_scene"][1])
+                return math.hypot(px - balon_posesion[0], py - balon_posesion[1])
             # El más cercano de todos (sin árbitro); el más cercano con
             # equipo conocido. Si el portador es desconocido, no se toca.
             candidatos = [p for p in m["people"] if p.get("team") != "arbitro"]
@@ -2988,6 +3014,25 @@ def _exportar_informe(informe: dict, estadisticas: dict, pases: list[dict],
     for tramo in est["posesion_por_tramos"]:
         lineas.append(f"| {tramo['tramo']} | {tramo['local_pct']}% | "
                       f"{tramo['visitante_pct']}% | {tramo['desconocido_pct']}% |")
+    # Fidelidad del balón (Paso 1): cobertura, no precisión. Sin
+    # anotación humana no se puede afirmar mejora porcentual.
+    fid = est.get("ball_fidelity") or {}
+    if fid:
+        lineas += [
+            "",
+            "## Fidelidad del balón",
+            "",
+            f"- Balón YOLO confirmado: {fid.get('ball_yolo_confirmed_pct', 0)}% "
+            f"· Interpolado: {fid.get('ball_interpolated_pct', 0)}% "
+            f"· Kalman: {fid.get('ball_kalman_pct', 0)}% "
+            f"· Sin balón: {fid.get('ball_missing_pct', 0)}%",
+            f"- Huecos sin balón confirmado > 1 s: {fid.get('gaps_over_1s', 0)} "
+            f"· Detecciones aisladas rechazadas: {fid.get('isolated_rejected', 0)} "
+            f"· Saltos imposibles rechazados: {fid.get('rejected_impossible_jumps', 0)}",
+            "- La posesión solo se calcula con balón YOLO confirmado; "
+            "Kalman e interpolado no cuentan como detección.",
+            "",
+        ]
     lineas += [
         "",
         "## Eventos",
@@ -3206,6 +3251,10 @@ def export_tracking_json(muestras: list[dict], informe: dict,
             muestra_json["bd"] = m["ball_detector"]
         if bf is not None:
             muestra_json["bf"] = bf
+        if m.get("ball_confirmed"):
+            # Balón YOLO confirmado por persistencia (Paso 1); sin este
+            # flag, un bf="yolo" heredado no garantiza confirmación.
+            muestra_json["bc"] = True
         if bs and bs.get("sigma") is not None:
             # Desviación de posición (unidades normalizadas de imagen),
             # estimación interna del filtro, no error validado frente a GT.
@@ -3260,6 +3309,7 @@ def export_tracking_json(muestras: list[dict], informe: dict,
         "player_stats": player_stats,
         "tactical_analysis": tactical_stats,
         "quality": quality_stats,
+        "ball_fidelity": informe.get("ball_fidelity"),
         "samples_count": len(samples),
         "samples": samples,
     }
@@ -4467,6 +4517,11 @@ def _analizar_impl(
     # Filtro de Kalman (idea VEO): suaviza la trayectoria y predice el
     # balón en huecos de hasta 1 s; va antes de la posesión/territorio.
     muestras = _filtro_kalman_balon(muestras)
+    # Paso 1, fidelidad del balón: solo el balón YOLO confirmado por
+    # persistencia (3 muestras compatibles en 0,5 s) alimenta la
+    # posesión; las detecciones aisladas no se exportan como YOLO.
+    # Va antes de _compensar_camara, que deriva ball_scene de ball_s.
+    muestras, ball_fidelity = apply_ball_fidelity(muestras)
     muestras = _compensar_camara(muestras)
     muestras = _anotar_posesion(muestras, team_local, team_visitante)
     muestras = _anotar_porteros(muestras)
@@ -4495,6 +4550,9 @@ def _analizar_impl(
     estadisticas = _calcular_estadisticas(
         muestras, resultados, pases, secuencias,
         team_local, team_visitante, duracion_partido)
+    # Bloque de fidelidad del balón (Paso 1): va en las estadísticas,
+    # en el informe base y en el tracking JSON. Cobertura, no precisión.
+    estadisticas["ball_fidelity"] = ball_fidelity
     if debug_muestras_path is not None:
         import pickle
         with open(debug_muestras_path, "wb") as fh:
@@ -4518,6 +4576,7 @@ def _analizar_impl(
         "match_duration_s": duracion_partido,
         "video_duration_s": duracion_video,
         "samples_analyzed": len(muestras),
+        "ball_fidelity": ball_fidelity,
         # Mapa del campo: pedido (checkbox) vs activo de verdad. Si se
         # pidió y no se activó, el modelo pitch_keypoints.pt no estaba
         # y la descarga falló: la pantalla de Vídeo avisa en vez de

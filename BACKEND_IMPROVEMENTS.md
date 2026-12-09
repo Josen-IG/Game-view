@@ -103,10 +103,43 @@ py model_evaluation.py --ground-truth "anotaciones.json" --tracking "partido_tra
 py -m unittest discover -s tests -v
 ```
 
-Para afirmar que el sistema ha mejorado, ejecutar versión anterior y
-candidata sobre **los mismos partidos inéditos y etiquetas humanas**,
-comparar además latencia, mAP de YOLO e IDF1/HOTA con una implementación
-de evaluación MOT estándar. Sin este conjunto de referencia la mejora
-es **estructural, no una mejora porcentual demostrada**.
+## 7. Paso 1 — Fidelidad del balón (2026-12-09, Game-view)
+
+El balón era el cuello de botella: precisión 0,652, recall 0,70,
+mAP50 0,685, 138 falsos positivos en 876 imágenes, recall 0,668 en
+balones diminutos (medición con etiquetas automáticas, no humanas).
+Este paso no cambia el modelo: añade un filtro de fidelidad en
+`ball_fidelity.py`, aplicado en `_analizar_impl` después del Kalman
+y antes de compensar la cámara.
+
+- Persistencia temporal: una detección YOLO del balón solo se marca
+  como confirmada (`ball_confirmed`) si forma parte de una racha de
+  al menos 3 detecciones YOLO aceptadas, compatibles en posición y
+  velocidad (paso <= 25 alturas/s), cuyas 3 primeras están dentro de
+  0,5 s. Las detecciones aisladas no se exportan como `bf="yolo"`.
+- Saltos imposibles: un paso > 25 alturas/s rompe la racha y se
+  cuenta en `rejected_impossible_jumps`. El filtro de saltos de
+  `_suavizar_balon` y el rechazo por innovación del Kalman siguen
+  siendo la primera defensa.
+- Confianzas separadas: el YOLO corre con un único `conf=0,10` en
+  `predict` para jugadores y balón; la separación se aplica después.
+  El balón usa `BALL_YOLO_CONF = 0,10` en bruto, sin bajarlo (a 0,25
+  el balón casi desaparece). Los jugadores usan
+  `PLAYER_MIN_CONFIDENCE = 0,65` como umbral documentado; en este
+  paso no se aplica a su tracking, para no cambiar su recall sin
+  medirlo.
+- Posesión: solo se calcula con balón confirmado YOLO. Un balón
+  interpolado o predicho por Kalman, o una detección aislada, no
+  cambia la posesión (la dura se congela, la suave rompe su racha).
+- Bloque de fidelidad: en el tracking JSON (`ball_fidelity`), en las
+  estadísticas y en el informe: % de muestras con balón YOLO
+  confirmado / interpolado / Kalman, % sin balón, huecos > 1 s sin
+  balón confirmado, detecciones aisladas rechazadas y cobertura.
+  Cobertura no es precisión.
+- Tiros, goles y córners siguen sin reactivarse.
+- Validación pendiente: ejecutar el baseline y esta versión sobre los
+  mismos 10 minutos de VEO con anotación humana y comparar con
+  `model_evaluation.py` antes de afirmar mejora porcentual. Tests:
+  `tests/test_ball_fidelity.py` (16 tests sintéticos).
 
 La pestaña Vídeo y `match.py` permanecen sin cambios.
