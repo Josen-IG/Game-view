@@ -700,3 +700,493 @@ el candidato, no disponible en un tracking anterior al Paso 1);
 CLI de extremo a extremo en subproceso. Suite completa: **267
 tests OK** (antes 243; +24 nuevos, 0 regresiones). Ningún test
 usa vídeo real ni anotaciones reales.
+
+## 12. Paso 6 — Eventos, lo último: evaluación del clasificador temporal (2026-12-09, Game-view)
+
+**Estado:** implementado solo en local
+(`~/workspace/game-view-work/`). No se ha subido a GitHub, no se
+toca Match_view, no se toca la PR #2, no se toca
+`modelo_propio.pt`, **no se ha entrenado nada**, no se reactivan
+los eventos en producción. No hay resultados en vídeo real: no
+existe aún anotación humana de tiros/córners/goles, así que no se
+puede afirmar que los eventos funcionen.
+
+**Archivos:** `event_evaluation.py` (nuevo, solo stdlib salvo
+`model_evaluation`, `event_candidates` y
+`temporal_event_evidence`), `tests/test_event_evaluation_paso6.py`
+(nuevo, 28 tests sintéticos). No se modifican `video_track.py`,
+`event_candidates.py`, `temporal_event_evidence.py`,
+`model_evaluation.py` ni `ab_validation.py`: la puerta de
+producción sigue siendo la misma (`suggest_key_moments` devuelve
+`[]` por defecto; las hipótesis temporales siguen marcadas como
+`experimental_unverified`).
+
+### Qué evalúa
+
+`evaluate_temporal_events(ground_truth, tracking, tolerance_s=2.0,
+kickoff_s=None)` puntúa el clasificador temporal existente contra
+eventos anotados por humano y devuelve TP/FP/FN, precisión, recall
+y F1 por tipo (`shot`, `corner`, `goal`) y en total, más la puerta
+de activación. El matching es el mismo que en
+`model_evaluation.evaluate_events` (voraz al más cercano, cada
+verdad se empareja una sola vez) y reutiliza su `_score_counts`;
+no reimplementa métricas. Se puede usar desde `ab_validation.py`
+o desde `model_evaluation.py` con el mismo formato de ground truth
+(`{"events": [{"type": "shot"|"corner"|"goal", "t": ...}]}`,
+`t` en tiempo absoluto del vídeo).
+
+### Solo balón confirmado Paso 1+2
+
+`confirmed_ball_samples()` solo deja pasar muestras con
+`bf == "yolo"` Y `bc == True` (en muestras internas,
+`ball_confirmed`). Un balón `kalman` o `interpolado`, o un
+`bf == "yolo"` sin confirmar (detección aislada rechazada por la
+persistencia del Paso 1), NUNCA genera una predicción de evento.
+El informe incluye `confirmed_ball_samples` y
+`confirmed_ball_pct`: cobertura, no precisión.
+
+### De dónde sale cada predicción (modo evaluación, no producción)
+
+- **Tiro:** `experimental_shot_sequences` (jugador a <= 2,5 m
+  antes del desplazamiento, al menos 4 observaciones YOLO
+  seguidas en trayectoria coherente hacia portería, velocidad
+  12–42 m/s). La vía geométrica de tiros de
+  `event_candidates.py` NO se usa: no exige jugador cercano, es
+  más débil y duplicaría el mismo tiro.
+- **Córner:** `suggest_key_moments(experimental=True)` filtrado a
+  córner (balón parado >= 0,5 s junto a una esquina y salida clara
+  hacia el interior).
+- **Posible gol:** la misma función, filtrada a gol (cruce medido
+  de la línea con observaciones a ambos lados y balón entre
+  postes). Nunca se infiere un gol por entrar en el área ni por
+  un tiro.
+
+Todas las predicciones llevan `status`
+`experimental_unverified` o `suggested`: ninguna es un evento
+confirmado.
+
+### Puerta de activación (umbrales propuestos, no medidos)
+
+`check_activation_gate()` devuelve `accepted` solo si los tres
+tipos pasan a la vez: al menos 5 eventos anotados por tipo
+(`MIN_LABELLED_EVENTS_PER_TYPE = 5`), precisión >= 0,80 y recall
+>= 0,70 por tipo. `rejected` si algún tipo medible falla;
+`blocked` en cualquier otro caso (falta anotación o métrica sin
+definir). Mientras el veredicto no sea `accepted`, los eventos
+siguen desactivados en producción. Un tipo sin eventos anotados
+queda como `unknown`, nunca como aprobado.
+
+### Qué NO hace
+
+- No inventa eventos ni etiquetas: un tipo de evento anotado
+  desconocido (p. ej. `pass`) o un evento sin instante numérico
+  es `ValueError`, no se reinterpreta. Un tracking sin muestras
+  también es `ValueError`.
+- No modifica el tracking ni escribe en él: el CLI solo lee el
+  ground truth y el tracking y escribe el informe de salida.
+
+### Uso
+
+```bash
+python event_evaluation.py --ground-truth eventos_anotados.json \
+  --tracking partido_tracking.json \
+  [--tolerance 2.0] --output evaluacion_eventos.json \
+  [--report evaluacion_eventos.md]
+```
+
+Falla con un error claro (código 2, sin escribir informe) si
+falta el ground truth o el tracking, o si la anotación trae un
+tipo o instante inválido. El informe `.md` incluye la
+advertencia: eventos no validados en vídeo real.
+
+### Vía alternativa: OpenSportsLab Ball Action Spotting
+
+Estado documentado en `event_evaluation.OPENSPORTSLAB_ALTERNATIVE`
+y en `MODEL_INTEGRATIONS.md` sección 2; **no instalado ni
+ejecutado aquí** (ni en este entorno ni en el principal):
+
+- Modelo `OSL-loc-snbas-2025-e2e`, revisión `54e24a6`, checkpoint
+  de unos 152 MB (AGPL-3.0), en
+  https://huggingface.co/OpenSportsLab/OSL-loc-snbas-2025-e2e.
+- Código `opensportslib`, revisión
+  `b2fe8f16a35336d93b1b0eabe1741bbbbc36cd68`
+  (`requirements-actions.txt`).
+- Entorno aparte Python 3.12: `python setup_model_envs.py actions`
+  (`.model-envs/actions`); no se instala en el entorno principal.
+- Entrada: tramo de vídeo a 25 fps y 398 × 224; salida normalizada
+  por `model_jobs.normalize_actions` (12 clases, NMS temporal de
+  2 s, umbral 0,5 por defecto). Entrada en `action_review.py`
+  sobre un tracking ya guardado, sin repetir el tracking.
+- Clases relevantes para este paso: `SHOT` → `shot`, `GOAL` →
+  `goal`. **No tiene clase de córner**: un córner seguiría
+  necesitando la heurística geométrica o anotación manual.
+- Se evalúa con la misma puerta que la vía temporal: sus
+  propuestas (`source: opensportslab_ball_action`, `status:
+  suggested`) se puntúan contra eventos anotados por humano con
+  los mismos umbrales propuestos. Sin clips etiquetados de tiros
+  y goles, tampoco se puede afirmar nada de OSL.
+
+### Qué falta exactamente para poder activar los eventos con seguridad
+
+Clips etiquetados por humano (anotación manual, nunca
+autoetiquetas del tracking), con `t` en tiempo absoluto del vídeo:
+
+- **Tiros:** al menos 5 tiros anotados (mínimo propuesto para
+  evaluar; más es mejor), con variedad: a puerta y fuera, desde
+  dentro y fuera del área, con y sin portero visible. Sin ellos,
+  la precisión/recall de `shot` es `unknown` y la puerta queda
+  bloqueada.
+- **Córners:** al menos 5 córners anotados (saque de esquina
+  completo: balón parado en la esquina + ejecución). OSL no
+  cubre este tipo: solo la vía geométrica o la anotación manual.
+- **Goles:** al menos 5 goles anotados, con el instante del cruce
+  de la línea. Son los más escasos: en un solo partido puede no
+  haber 5, así que probablemente hagan falta varios partidos.
+- **Clips negativos:** tramos con pases largos, centros y
+  despejes hacia portería sin tiro (los falsos positivos
+  esperables del clasificador temporal) y balones parados en
+  esquina que NO son córner, para medir FP de verdad. Sin
+  negativos, una precisión de 1,0 no significa nada.
+- **El mismo vídeo VEO y el mismo saque** que el tracking
+  evaluado, para que las `t` anotadas y las del tracking
+  coincidan; y balón confirmado suficiente en esos tramos (si el
+  balón no está confirmado en el instante del evento, el evento
+  es FN por construcción, no por el clasificador).
+
+Hasta tener esa anotación y un veredicto `accepted`, los eventos
+siguen desactivados: `analyze_video` devuelve `results == []` y
+`suggested_events == []` en producción.
+
+### Tests
+
+`tests/test_event_evaluation_paso6.py`: 28 tests nuevos, todos
+sintéticos con resultados calculados a mano (sin vídeo real ni
+anotaciones reales): solo balón YOLO confirmado genera eventos
+(kalman/interpolado/yolo sin confirmar no predicen nada); tiro
+temporal con jugador cercano y 4 YOLO seguidas (y sin jugador,
+con solo 3, o lento, no predice); córner parado + reanudación (y
+sin reanudación, no); cruce medido de línea de gol (y balón que
+se para antes, no); puntuación por tipo (TP/FP/FN, precisión y
+recall exactos, tolerancia límite 2,0 s); ground truth vacío solo
+mide FP; tipo desconocido o instante inválido es error; tracking
+sin muestras es error; producción sigue desactivada por defecto;
+puerta accepted con 5 anotados por tipo y métricas perfectas,
+rejected con precisión 5/7 = 0,714 < 0,80, blocked con menos de 5
+anotados por tipo; estado de OpenSportsLab documentado como no
+instalado/no evaluado; CLI de extremo a extremo en subproceso y
+fallo con código 2 sin escribir informe si falta el ground truth.
+Suite completa: **295 tests OK** (antes 267; +28 nuevos, 0
+regresiones). Ningún test usa vídeo real ni anotaciones reales.
+
+## 13. YOLO11n SoccerNet ball como segundo voto del balón (2026-12-09, Game-view, solo local)
+
+**Estado:** implementado solo en local
+(`~/workspace/game-view-work/`). No se ha subido a GitHub, no se
+toca Match_view, no se toca la PR #2, no se toca
+`modelo_propio.pt`, **no se ha entrenado nada**, no se reactivan
+los eventos en producción. No hay resultados en vídeo real: el
+modelo no publica mAP numérico y SoccerNet es retransmisión
+profesional, no VEO en plano abierto.
+
+**Decisión:** este es el candidato decidido como mejor y más
+rápido solo para el balón, por orden de Josenrique el 2026-12-09:
+no quiere volver a reentrenar (lo ha intentado muchas veces y
+cree haber llegado al límite) ni correrlo en local ni gastar
+memoria. YOLO11n es la variante más pequeña y rápida de YOLO11
+(~2,6 M de parámetros, ~6,5 GFLOPs), una sola clase balón,
+frente a YOLOv9c con 25,5 M de parámetros y 102,8 GFLOPs, y
+frente al modelo oficial de RoboFlow, que en su versión 1
+publicada tiene balón con recall 0,40 y mAP50 0,42. Es una
+decisión de candidato a probar en VEO, no una mejora medida.
+
+**Modelo:** `bambezius/yolo11n-soccernet-ball` (Hugging Face),
+`best.pt`, YOLO11n afinado solo para el balón con anotaciones
+SoccerNet-v3. La página dice que `best.pt` es el mejor
+checkpoint por mAP50-95 de validación, pero NO publica el valor
+numérico: no se afirma ninguna métrica. Se carga con
+`ultralytics.YOLO(".../best.pt")`.
+
+**Archivos:** `soccernet_ball.py` (nuevo),
+`tests/test_soccernet_ball.py` (nuevo, 16 tests). No se modifican
+`video_track.py`, `ball_second_vote.py`, `roboflow_ball.py`,
+`modelo_propio.pt` ni las secciones 1-12 de este documento.
+
+### Qué hace
+
+- `SoccernetBallClient` carga `best.pt` con carga perezosa de
+  `ultralytics` (error claro con `pip install ultralytics` si
+  falta) y descarga con `hf_hub_download` (repo público,
+  `token=False`, error claro con `pip install huggingface_hub`
+  si falta) o usa la caché local
+  `models/yolo11-soccernet/best.pt` (la ruta que sugiere la
+  página: `hf download bambezius/yolo11n-soccernet-ball best.pt
+  --local-dir models/yolo11-soccernet`). Los pesos nunca se suben
+  al repo. No hay ninguna clave de API.
+- `parse_soccernet_detections` normaliza las cajas YOLO a
+  candidatas de balón en formato Game-view (plano 0-100, `px` /
+  `py`, `w` / `h`, `conf`, `detector="soccernet_ball"`),
+  filtrando solo la clase balón, con recorte al fotograma y
+  umbral de confianza (0,2 por defecto).
+- `extract_ball_class_ids` saca los ids de clase balón de
+  `model.names`; si el checkpoint trae una única clase sin
+  nombre reconocido, se asume que es el balón (el repo es
+  solo-balón).
+- `decide_soccernet_vote` reutiliza `decide_second_vote` del
+  Paso 2 (acuerdo / recuperación / desacuerdo, sin comparar
+  confianzas entre modelos) y reetiqueta la recuperación como
+  `soccernet_ball`. `should_invoke_soccernet` usa la misma
+  política que el Paso 2: solo fotogramas dudosos o sin balón
+  base, nunca en cada fotograma.
+- Un balón recuperado pasa después por la persistencia del Paso 1
+  (3 detecciones YOLO compatibles en 0,5 s) antes de
+  confirmarse y alimentar la posesión, como cualquier balón YOLO.
+
+### Qué falta para la A/B en Colab
+
+La comparación es con el mismo clip de 10 minutos de VEO y el
+mismo saque que la validación A/B del Paso 5 (base contra base
+más SoccerNet, y base más RoboFlow): precisión del balón > 0,652,
+recall no < 0,70 y falsos positivos del balón reducidos al menos
+un 30 %. Falta:
+
+- El vídeo VEO de 10 minutos y el minuto del saque (MM:SS), y la
+  anotación humana de 60 fotogramas: solo Josenrique puede
+  darlos.
+- Descargar `best.pt` en Colab con GPU (`hf download
+  bambezius/yolo11n-soccernet-ball best.pt --local-dir
+  models/yolo11-soccernet`, o dejar que el cliente lo descargue
+  solo) e instalar `ultralytics` en la sesión de Colab. No se
+  corre en el C: local de Josenrique.
+
+### Tests
+
+`tests/test_soccernet_ball.py`: 16 tests nuevos, todos
+sintéticos con mocks de ultralytics (sin descargar pesos reales
+ni llamar a la red): solo clase balón y coordenadas 0-100, balón
+de confianza baja descartado, respuesta vacía o malformada sin
+candidatas, recorte al fotograma, confianza inválida, clase
+no-balón descartada, ids de clase balón desde `names`, clase
+única sin nombre asumida balón, varias clases sin balón sin ids,
+pesos inexistentes, ultralytics ausente con error claro,
+`predict` con modelo falso, recuperación con base ausente y
+etiqueta `soccernet_ball`, acuerdo que mantiene la base,
+invocación solo en fotogramas dudosos, y contadores. Verificado
+con `~/workspace/.gv-venv/bin/python -m unittest
+tests.test_soccernet_ball -v`: **16 tests OK**. La suite
+completa no se re-verificó en este entorno porque falta `cv2`:
+no se afirma su total.
+
+## 14. Entrenamiento YOLO26 small estilo GemsLabs (2026-12-09, Game-view, solo notebook de Colab, sin entrenar)
+
+Josenrique pidió hacer lo mismo que GemsLabs para nuestra herramienta, tras
+ver su vídeo «How to Train a Custom YOLO Object Detection Model | Football
+Dataset + Roboflow + Colab (part1)» (https://www.youtube.com/watch?v=zou65qXoD38).
+Eso reabre el reentrenamiento solo para este caso en Colab con GPU, no en
+local: su decisión anterior de no reentrenar queda aparcada para este
+entrenamiento, no borrada (ver Paso 4, sección 10).
+
+### Qué es la receta de GemsLabs y qué se adapta
+
+GemsLabs entrena YOLO26 small en Colab T4 gratis, con clases jugador, balón
+y árbitro, etiquetado en Roboflow con autoetiquetado SAM 3 y revisión manual,
+confianza 50 % general y ~40 % para el balón, división 80/10/10, 40-100
+épocas para un prototipo e imgsz 640 o 1280 para el balón. Su vídeo no publica
+ninguna cifra de precisión o mAP: solo afirmaciones cualitativas, y su
+material es retransmisión de la Premier League, no VEO en plano abierto.
+
+Adaptaciones a Game-view, documentadas en el notebook:
+
+- **imgsz 1280, no 640:** en VEO el balón mide 3-5 px a 640 y 6-10 px a 1280.
+- **60 épocas máx. con paciencia 12** (plan del Paso 4), batch 8, semilla 42,
+  AdamW, lr0 0,001. YOLO26 trae MuSGD de serie; se usa AdamW para que el
+  resultado sea comparable con el experimento 2026-11-17.
+- **Entrena DESDE `yolo26s.pt` preentrenado** (9,5 M de parámetros,
+  20,9 GFLOPs, mAP50-95 48,6 en COCO; verificado en local: ultralytics
+  8.4.231 lo carga, clases COCO con `sports ball` en 32). NO desde
+  `modelo_propio.pt`: es YOLO11 y no sirve como punto de partida de YOLO26.
+- **NO se usa la división 80/10/10 tal cual:** nuestro split ya es 80/20
+  estratificado por partido (3.899 train / 975 val) y, además, se reserva un
+  partido COMPLETO como holdout fuera de train y de val. Un reparto aleatorio
+  80/10/10 mezclaría fotogramas adyacentes del mismo partido entre splits.
+- **2 clases, no 3:** nuestras etiquetas solo tienen clase 0 (balón) y 1
+  (jugador); la clase 2 (árbitro) está pendiente de etiquetado manual y
+  `audit_dataset` la marcaría como inválida. El árbitro no se entrena aquí.
+- **Oversampling x1 del balón** en train, como en el Paso 4.
+
+### Notebook
+
+`Game-view_YOLO26_Entrenamiento.ipynb` (23 celdas, 11 de código, validado
+con `json.load` + `ast.parse`): 1) comprobar GPU T4, 2) montar Drive,
+3) clonar/actualizar main de Game-view y fotografiar `modelo_propio.pt`,
+4) instalar ultralytics y descargar `yolo26s.pt`, 5) copiar y descomprimir
+`dataset_yolo_propio_images.zip` de Drive (580.967.795 bytes), 6) auditar
+con `audit_dataset` y fijar el plan YOLO26 con holdout provisional
+(Sevilla Atlético vs Betis Deportivo), 7) `prepare()` + exclusión del
+holdout + re-audit, 8) incorporar ejemplos difíciles del Paso 3 solo si hay
+etiquetas humanas corregidas, 9) entrenar YOLO26s, 10) validar el candidato
+con `validate()` + `fixed_threshold_counts()` + `cpu_benchmark()` (de
+`retrain_experiment.py`, a imgsz 960 para comparar con el baseline) más un
+chequeo extra del balón a imgsz 1280 y confianza 0,40, 11) cierre con los
+pesos como candidatos, sin desplegar.
+
+Dos interruptores, ambos en `False` por defecto: `HOLDOUT_CONFIRMADO`
+(celda 6) y `EJECUTAR_ENTRENAMIENTO` (celda 9). Solo entrena si Josenrique
+pone AMBOS en `True` en Colab. Los artefactos van a una carpeta nueva en
+Drive, `Match_view_yolo26_<timestamp>Z`, nunca a la del 2026-11-17.
+
+NO se usa `retrain_experiment.run()`: está fijada a YOLO11n/YOLO11s con
+imgsz 960. Tampoco se usa `validate_retrain_plan` del Paso 4: es específica
+de YOLO11n/YOLO11s con imgsz 960 y rechazaría este plan; la puerta es
+`check_missing_data` + la confirmación del holdout.
+
+### Qué falta para poder entrenar en Colab
+
+- El ZIP `dataset_yolo_propio_images.zip` en Drive, carpeta Git Hub
+  (580.967.795 bytes, 4.378 imágenes; faltan 397/99 `cirbonero_r2`).
+- Las etiquetas `dataset/labels/train` y `labels/val` del repo Game-view
+  (4.874 etiquetas; verificadas en GitHub, las imágenes NO están en el repo).
+- Confirmación del holdout provisional (Sevilla Atlético vs Betis Deportivo)
+  o un 19º partido no visto.
+- La anotación humana de los 60 fotogramas de Galapagar
+  (`test_videos/anotaciones_galapagar_60.json`, aún sin rellenar) para la
+  validación A/B del Paso 5 después del entrenamiento.
+
+### Estado
+
+Solo notebook, sin entrenar nada en local, sin subir nada a GitHub.
+`modelo_propio.pt` queda intacto. Los pesos YOLO26s, cuando existan, serán
+candidatos: la aceptación exige precisión del balón claramente por encima
+de 0,652, recall no inferior a 0,70 y falsos positivos del balón reducidos
+al menos un 30 %, medidos contra anotación humana en el Paso 5.
+
+## 15. Adaptaciones del tutorial de RoboFlow (2026-12-09, Game-view, Paso 7)
+
+Josenrique pidió aplicar también a nuestra herramienta el tutorial de
+RoboFlow «Tutorial de IA para fútbol: Desde lo básico hasta las
+estadísticas avanzadas con Python»
+(https://www.youtube.com/watch?v=aBVGKoNZQUw, 22 ago 2024, 1:30:18).
+Es un tutorial con YOLOv8 afinado (balón, portero, jugador, árbitro)
+con solo unas 400 imágenes, imgsz 1280, ByteTrack solo para jugadores,
+equipos por SigLIP + UMAP + K-Means, 32 puntos clave del campo con
+YOLOv8x-pose, homografía a radar y diagrama de Voronoi de control
+territorial, con metraje de la Bundesliga Data Shootout de Kaggle en
+clips de 30 s de retransmisión. Su pipeline completo corre a ~1 fps
+como prueba de concepto. No es un sistema terminado para partidos
+completos en VEO.
+
+### Los números, sin afirmar mejora
+
+En su validación (49 imágenes, 1.174 instancias) el balón da
+precisión 0,889, recall 0,578 y mAP50 0,70 con solo 45 balones. Nuestro
+modelo, en 876 imágenes, da precisión 0,652, recall 0,70 y mAP50
+0,685. El suyo es más preciso pero falla más balones; el nuestro
+encuentra más, con más falsos positivos. El mAP50 es casi igual
+(0,70 frente a 0,685), pero el suyo se mide con 45 balones y el
+nuestro con 2.078 balones en el dataset. No se puede afirmar que su
+receta mejore nuestro balón sin medirla en nuestro vídeo con
+anotación humana.
+
+### Qué se adoptó
+
+- **Control territorial con Voronoi** (`territorial_control.py`,
+  solo stdlib, sin scipy): cada celda del campo (105x68 m nominal)
+  pertenece al equipo de su jugador visible más cercano; devuelve
+  porcentaje de control por equipo, mapa de celdas y área por tercios,
+  con la posesión suave del balón como desempate opcional. Se calcula
+  en `_calcular_estadisticas` y sale en el informe y en el tracking
+  JSON como `control_territorial_voronoi`. Es DESCRIPTIVO: con cámara
+  VEO que sigue al balón solo se ven los jugadores visibles, no los
+  22. Si no hay homografía válida o falta un equipo entero, el
+  resultado es `unknown`, nunca un porcentaje inventado. No cambia la
+  posesión (Paso 1) ni los eventos. Por coste, el resumen usa celdas
+  de 2 m y una muestra de cada 25 (medido: ~24 ms por muestra a 1 m,
+  ~6 ms a 2 m); la función por muestra usa 1 m por defecto.
+- **Limpieza de la trayectoria del balón en metros**
+  (`ball_pitch_cleaning.py`, solo stdlib): un punto de `ball_pitch_s`
+  que implica más de 35 m/s (PITCH_MAX_SPEED_MS, el tope ya adoptado)
+  y no lo confirma el siguiente punto se descarta, y se quitan los
+  picos de salto y vuelta. Va en `_analizar_impl` después de la
+  corrección del eje x y del rechazo de saltos colectivos, antes de
+  las estadísticas, y la velocidad en campo se recalcula desde la
+  trayectoria limpia. El contador sale en las estadísticas como
+  `ball_pitch_cleaning` y en el informe. No toca el balón en escena,
+  la posesión ni los eventos.
+
+### Qué ya estaba cubierto y no se duplicó
+
+- **imgsz 1280:** ya se usaba en análisis, por el mismo motivo que
+  el tutorial (el balón es diminuto).
+- **Un solo balón por fotograma:** `_elegir_balon` ya elige una sola
+  candidata por fotograma por compatibilidad con la trayectoria, no
+  solo por confianza. RoboFlow descarta el fotograma entero si hay
+  más de un balón; aquí se conserva el mejor, que pierde menos balón.
+- **Salto imposible en escena:** `_suavizar_balon` ya filtra saltos
+  de más de 25 alturas/s, `_limpiar_picos_balon` quita los picos de
+  teletransporte y vuelta, el Kalman rechaza innovaciones imposibles
+  y la velocidad en campo ya se capaba a 35 m/s. El hueco real que
+  quedaba era solo la trayectoria EN METROS: un punto imposible
+  seguía en `ball_pitch_s` (contaba en los tercios y se dibujaba en
+  el radar) aunque la distancia recorrida no lo acumulara. Eso es lo
+  que limpia el Paso 7.
+- **Promediado de la homografía en 5 fotogramas: NO se adopta.**
+  RoboFlow promedia las matrices de homografía en una ventana de 5
+  fotogramas porque su cámara de retransmisión es casi fija. En VEO
+  la cámara sigue al balón: cada keyframe es una vista distinta y
+  promediar matrices de vistas distintas es geométricamente
+  inválido. `PitchMapper` ya lo documenta en el código y usa la H
+  nueva de cada keyframe, con la última H válida aguantando hasta
+  60 s. La docstring antigua que decía "se suaviza con la anterior
+  (0,7/0,3)" no refleja el código y queda pendiente de corregir.
+
+### Qué NO se adopta y por qué
+
+- **ByteTrack: NO se reinstala.** Se quitó a propósito: con cámara
+  VEO que sigue al balón, el pan/zoom entre muestras rompía sus
+  tracks (de 18 personas a 0 en pocos fotogramas) y se tragaba el
+  balón (0 % de muestras con balón frente a ~20 % con `predict()`).
+  El tutorial lo usa solo para jugadores y solo con retransmisión
+  estable, y ni siquiera sigue el balón con él: el balón solo se
+  detecta por fotograma. Nuestra asociación propia por vecino más
+  cercano sigue siendo la vía en VEO.
+- **SigLIP + UMAP + K-Means para equipos: NO se implementa como
+  sustituto.** Es pesado y offline (478 recortes, embeddings de 768
+  dimensiones, reducción y clustering por partido) y nuestro
+  clasificador por color HSV del torso + votos por track ID ya
+  funciona por fotograma en el pipeline. Queda la puerta abierta a
+  probarlo offline en Colab como comparación, no como sustituto.
+- **32 puntos clave y radar:** ya estaban en Game-view (modelo de
+  32 puntos documentado en `MODEL_INTEGRATIONS.md`, pendiente de
+  validar con pesos reales; radar con controles de calidad). El
+  Voronoi es la única pieza nueva de ese bloque.
+
+### Tests
+
+`tests/test_territorial_control_paso7.py`: 13 tests (rejilla y
+empates, desempate por posesión, unknown sin un equipo o sin
+homografía, porteros que cuentan como su equipo, árbitro y
+desconocidos ignorados, resumen con media y muestras sin datos,
+integración en `_calcular_estadisticas` sin cambiar el territorio
+proxy). `tests/test_ball_pitch_cleaning_paso7.py`: 11 tests (línea
+lenta intacta, pico eliminado, salto sin confirmar eliminado, salto
+confirmado conservado como un saque de puerta, menos de 3 puntos sin
+quitar nada, huecos None, umbral personalizado, solo se toca
+`ball_pitch_s` y no el balón en escena, recálculo de velocidad con
+retroceso de 0,5 s y capado a 35 m/s). Verificado con
+`~/workspace/.gv-venv/bin/python -m unittest discover -s tests`:
+**347 tests, 1 error preexistente** en
+`test_soccernet_ball.ClientConfigTests.test_missing_ultralytics_raises_runtime_error`
+(falla desde que ultralytics está instalado en el venv, antes del
+Paso 7; no lo toca este paso). Sin entrenar, sin descargar pesos,
+sin subir a GitHub.
+
+### Qué falta para validar el Voronoi en vídeo real
+
+- La anotación humana de los 60 fotogramas de Galapagar
+  (`test_videos/anotaciones_galapagar_60.json`, aún sin rellenar):
+  sin ella el Voronoi es descriptivo, no medido.
+- Homografía válida en las muestras que se agregan: el resumen solo
+  usa muestras con `pitch_ok` y ambos equipos visibles; en un partido
+  VEO con cámara que sigue al balón, muchas muestras quedan fuera y
+  el porcentaje es del juego visible, no del partido entero.
+- Repetir en un partido VEO en plano abierto, el caso real de
+  Game-view, no en retransmisión con cámara móvil como Galapagar.

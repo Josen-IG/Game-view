@@ -95,6 +95,9 @@ from ball_fidelity import (apply_ball_fidelity, ball_is_confirmed,
 from ball_second_vote import (count_decision, decide_second_vote,
                               new_second_vote_counts,
                               should_invoke_yolov9, update_prediction)
+from territorial_control import territorial_control_summary
+from ball_pitch_cleaning import (apply_pitch_ball_cleaning,
+                                 recompute_ball_speed_ms)
 
 # ---------------------------------------------------------------------------
 # Constantes / defaults (todos configurables por parámetro)
@@ -3027,6 +3030,11 @@ def _calcular_estadisticas(
             "periodo_min": COMPACIDAD_PERIODO_MIN,
             "tramos": _compacidad_equipos(muestras),
         },
+        # Control territorial por Voronoi (Paso 7, tutorial de RoboFlow):
+        # % de campo con el jugador visible más cercano de cada equipo.
+        # Descriptivo: con cámara VEO solo se ven los jugadores visibles,
+        # no los 22. No cambia la posesión ni los eventos.
+        "control_territorial_voronoi": territorial_control_summary(muestras),
     }
 
 
@@ -3150,6 +3158,28 @@ def _exportar_informe(informe: dict, estadisticas: dict, pases: list[dict],
         "| Minuto | Evento | Equipo | Confianza | Resumen |",
         "|---|---|---|---|---|",
     ]
+    # Paso 7, control territorial por Voronoi (descriptivo) y limpieza
+    # de la trayectoria del balón en metros. Se insertan antes de los
+    # cortes, sin tocar posesión ni eventos.
+    _voronoi = est.get("control_territorial_voronoi") or {}
+    if _voronoi.get("status") == "ok":
+        lineas.insert(
+            lineas.index("## Cortes"),
+            f"- Control territorial Voronoi (jugador visible más cercano, "
+            f"{_voronoi.get('muestras_usadas', 0)} muestras): "
+            f"{team_local} {_voronoi.get('local_pct', 0)}% · "
+            f"{team_visitante} {_voronoi.get('visitante_pct', 0)}% · "
+            f"empate {_voronoi.get('tie_pct', 0)}% "
+            f"(descriptivo: solo jugadores visibles, no los 22)",
+        )
+    _limpieza = est.get("ball_pitch_cleaning") or {}
+    if _limpieza.get("puntos_eliminados"):
+        lineas.insert(
+            lineas.index("## Cortes"),
+            f"- Trayectoria del balón en metros: "
+            f"{_limpieza['puntos_eliminados']} puntos descartados por "
+            f"implicar más de 35 m/s sin confirmar",
+        )
     for r in resultados:
         lineas.append(f"| {format_mmss(r['seconds'])} | "
                       f"{EVENT_NAMES_ES.get(r['event'], r['event'])} | {r['team']} | "
@@ -4602,6 +4632,15 @@ def _analizar_impl(
     # Invalidar saltos de toda la escena que indican homografía
     # inestable. No afecta las detecciones en píxeles.
     reject_collective_pitch_jumps(muestras)
+    # Paso 7, limpieza de la trayectoria del balón en metros (regla de
+    # 5 m de RoboFlow adaptada): un punto de ball_pitch_s que implica
+    # más de 35 m/s y no lo confirma el siguiente se descarta, y se
+    # quitan los picos de salto y vuelta. Va después de la corrección
+    # del eje x y del rechazo colectivo, y antes de las estadísticas:
+    # la velocidad en campo se recalcula desde la trayectoria limpia.
+    # No toca el balón en escena, la posesión ni los eventos.
+    pitch_cleaned = apply_pitch_ball_cleaning(muestras)
+    recompute_ball_speed_ms(muestras)
     posesion_tramos = posesion_por_tramos(muestras, team_local, team_visitante)
     # Sin clasificación de candidatos/eventos (decisión del usuario,
     # 2026-11-13): el análisis solo trackea (jugadores + balón),
@@ -4624,6 +4663,15 @@ def _analizar_impl(
     # Bloque de fidelidad del balón (Paso 1): va en las estadísticas,
     # en el informe base y en el tracking JSON. Cobertura, no precisión.
     estadisticas["ball_fidelity"] = ball_fidelity
+    # Paso 7: puntos de la trayectoria del balón en metros descartados
+    # por imposibles (>35 m/s sin confirmar). Descriptivo, no precisión.
+    estadisticas["ball_pitch_cleaning"] = {
+        "puntos_eliminados": pitch_cleaned,
+        "velocidad_maxima_ms": 35.0,
+        "metodo": "Punto en metros descartado si implica >35 m/s y el "
+                  "siguiente punto no lo confirma, o si es pico de salto "
+                  "y vuelta (regla de 5 m de RoboFlow adaptada).",
+    }
     if debug_muestras_path is not None:
         import pickle
         with open(debug_muestras_path, "wb") as fh:
